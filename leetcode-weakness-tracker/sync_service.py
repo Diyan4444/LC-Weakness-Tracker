@@ -1,0 +1,143 @@
+"""Coordination service connecting LeetCode client, sync logic, and SQLite database."""
+
+from __future__ import annotations
+
+import datetime
+from typing import Any, Callable
+
+import db
+import leetcode_client
+from sync_logic import build_plans
+
+
+def run_sync(
+    full: bool = False,
+    progress_cb: Callable[[str, int, int | None, str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute submission synchronization from LeetCode.
+
+    Steps in order:
+      1. Validate credentials.
+      2. Verify active session and record username.
+      3. Determine mode (incremental if full=False and last_full_sync_at exists, else full).
+      4. Fetch submissions and insert into lc_submissions.
+      5. Fetch and cache metadata for any uncached problem slugs.
+      6. Build sessions and apply sync plan in an atomic transaction.
+      7. Record completion timestamp and summary.
+      8. Return comprehensive sync report.
+    """
+    # 1. Credentials check
+    leetcode_client.get_credentials()
+
+    # 2. Verify session
+    if progress_cb:
+        progress_cb("Checking login", 0, 1, "Verifying LeetCode session...")
+    username = leetcode_client.verify_session()
+    db.set_sync_state("leetcode_username", username)
+
+    # 3. Determine synchronization mode
+    has_prior_full = db.get_sync_state("last_full_sync_at") is not None
+    mode = "incremental" if (not full and has_prior_full) else "full"
+
+    # 4. Fetch submissions
+    known_ids = db.get_known_submission_ids() if mode == "incremental" else None
+    fetch_res = leetcode_client.fetch_submissions(known_ids=known_ids, progress_cb=progress_cb)
+    rows = fetch_res["rows"]
+
+    new_submissions_count = db.insert_submissions(rows)
+
+    warnings: list[str] = []
+    if fetch_res.get("hit_page_limit"):
+        warnings.append(
+            "Reached maximum page limit (1000 pages). Some older submissions may not have been downloaded."
+        )
+
+    # 5. Problem details cache update
+    catalog = db.get_catalog()
+    all_stored = db.get_all_submissions()
+    all_slugs = {s["slug"] for s in all_stored}
+    missing_slugs = [slug for slug in sorted(all_slugs) if slug not in catalog]
+
+    skipped_no_metadata: list[str] = []
+    stopped_early: str | None = None
+
+    total_missing = len(missing_slugs)
+    for idx, slug in enumerate(missing_slugs, start=1):
+        if progress_cb:
+            progress_cb(
+                "Fetching problem details",
+                idx,
+                total_missing,
+                f"Fetching metadata for {slug} ({idx}/{total_missing})...",
+            )
+        try:
+            details = leetcode_client.fetch_problem_details(slug)
+            if details is not None:
+                db.save_catalog_row(slug, details)
+                catalog[slug] = details
+            else:
+                skipped_no_metadata.append(slug)
+        except (
+            leetcode_client.AuthError,
+            leetcode_client.BlockedError,
+            leetcode_client.RateLimitError,
+            leetcode_client.NetworkError,
+        ) as err:
+            stopped_early = str(err)
+            break
+
+    # 6. Build attempt plans and apply atomically
+    if progress_cb:
+        progress_cb("Building attempts", 0, 1, "Generating practice sessions and updating schedule...")
+
+    # Always re-read all stored submissions to ensure full repair of any interrupted sync
+    all_submissions_for_plan = db.get_all_submissions()
+    plans = build_plans(all_submissions_for_plan)
+    processed_slugs = {
+        slug for slug in all_slugs if slug in catalog and slug not in skipped_no_metadata
+    }
+
+    plan_res = db.apply_sync_plan(plans, processed_slugs, catalog)
+    warnings.extend(plan_res.get("warnings", []))
+
+    # Mark last_full_sync_at if this was a completed full sync
+    now_iso = datetime.datetime.now().isoformat()
+    if mode == "full" and stopped_early is None:
+        db.set_sync_state("last_full_sync_at", now_iso)
+
+    # 7. Record sync state
+    summary_text = (
+        f"Mode: {mode}, New submissions: {new_submissions_count}, "
+        f"Attempts added: {plan_res['inserted']}, Updated: {plan_res['updated']}"
+    )
+    db.set_sync_state("last_sync_at", now_iso)
+    db.set_sync_state("last_sync_summary", summary_text)
+
+    # 8. Return detailed report
+    return {
+        "mode": mode,
+        "username": username,
+        "method": fetch_res["method"],
+        "new_submissions": new_submissions_count,
+        "total_submissions": len(all_submissions_for_plan),
+        "problems_in_data": len(all_slugs),
+        "attempts_inserted": plan_res["inserted"],
+        "attempts_updated": plan_res["updated"],
+        "attempts_unchanged": plan_res["unchanged"],
+        "attempts_removed": plan_res["removed"],
+        "problems_created": plan_res["problems_created"],
+        "skipped_no_metadata": skipped_no_metadata,
+        "warnings": warnings,
+        "stopped_early": stopped_early,
+    }
+
+
+def rebuild_from_scratch(
+    progress_cb: Callable[[str, int, int | None, str], None] | None = None,
+) -> dict[str, Any]:
+    """Delete all synced attempts and cached submissions, then perform a complete re-sync.
+
+    Preserves manual and CSV attempts as well as the problems catalog.
+    """
+    db.delete_synced_data()
+    return run_sync(full=True, progress_cb=progress_cb)
