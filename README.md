@@ -97,6 +97,20 @@ LeetCode has no official API, so the app uses the same login cookie your browser
 
 After that, click **Sync now** whenever you want to pull in new submissions; it only downloads what is new.
 
+### If sync gets blocked: import from your browser
+
+LeetCode sits behind Cloudflare, which sometimes blocks requests that come from scripts (like this app) even when your cookies are correct. Waiting does not always help. Your own browser is never blocked, so the app can use it instead:
+
+1. In the app, open **Sync from LeetCode** and expand **Import from your browser**.
+2. Copy the script shown there. It is also in [`leetcode-weakness-tracker/tools/export_leetcode_history.js`](leetcode-weakness-tracker/tools/export_leetcode_history.js), so you can read it first.
+3. Open https://leetcode.com in the browser where you are logged in, press **F12**, open the **Console** tab, paste the script and press **Enter**. Chrome and Edge may ask you to type `allow pasting` first.
+4. Leave the tab open until the console says **Done**. A file called `leetcode_export.json` is saved to your Downloads folder.
+   - The script first reads your recent submissions quickly. LeetCode stops serving that list after a few hundred pages (you will see a `403` in the console; that is expected). The script then lists every problem you attempted and reads each one's own history, skipping problems it already has in full. With a few hundred problems this takes roughly 5 to 15 minutes, because it waits about a second between requests.
+   - If anything fails, the file is **still saved** with everything collected so far and is marked as partial. Import it anyway, then run the script again later and import the new file.
+5. Back in the app, upload that file and click **Import file**.
+
+The script only reads your submission list (problem, verdict, time) and each problem's tags. It never reads your code, only talks to leetcode.com, and the file stays on your computer. You can repeat this any time; submissions you already have are skipped. You do not need `.env` for this route at all.
+
 > **Treat these two values like a password.** Anyone who has them can act as you on LeetCode. Never share `.env`, never paste it into an issue, and never commit it (it is already in `.gitignore`). The cookie expires after a few weeks; when sync says your session expired, repeat steps 2 to 8.
 
 ---
@@ -209,6 +223,7 @@ Solved cleanly moves a problem up one stage. Struggled keeps it where it is. Nee
 ## Privacy and safety
 
 - **Everything stays on your computer.** Your data lives in `leetcode-weakness-tracker/data/tracker.db`, a single file you can delete at any time.
+- **The browser export script only talks to leetcode.com** and saves its file locally. It is a plain, commented file in the repo so anyone can check it.
 - **Your cookie is only ever sent to leetcode.com**, to two fixed addresses (`https://leetcode.com/graphql` and `https://leetcode.com/api/submissions/`). The app has no server of its own and sends nothing anywhere else.
 - **Secrets are never shown or stored**: not in the UI, not in error messages, not in the database.
 - **Your code is never downloaded.** Only the verdict, timestamp and problem name of each submission.
@@ -233,7 +248,9 @@ LeetCode can change its unofficial endpoints at any time. If sync suddenly break
 |---|---|
 | "Missing LEETCODE_SESSION" | `.env` is not in the main project folder, or the values are empty. Check the file name is exactly `.env` (not `.env.txt`). Click **Reload credentials**. |
 | "Session expired" or "not signed in" | Your cookie expired. Copy fresh values from the browser (steps 2 to 8 above). |
-| Blocked / too many requests | LeetCode's bot protection kicked in. Wait 10 to 15 minutes and click **Sync now**; it continues where it stopped. |
+| "Cloudflare check blocked this app's request" | LeetCode is blocking scripted requests. Use [Import from your browser](#if-sync-gets-blocked-import-from-your-browser); it works even while the block lasts. |
+| "CSRF token did not match" or "LeetCode refused the request (HTTP 403)" | Your two cookie values are stale or came from different sessions. Copy **both** again from the same logged-in tab, click **Reload credentials**, then **Test connection**. |
+| "LeetCode asked us to slow down" | Too many requests. Wait 10 to 15 minutes and click **Sync now**; it continues where it stopped. |
 | "N problems are missing their topic tags" | The last sync stopped before it fetched every problem's details. Run **Sync now** again. |
 | Sample data mixed in with your real data | Stop the app, delete `leetcode-weakness-tracker/data/tracker.db`, start again and sync. (The "Show example data" switch on Submission insights is never saved, so it does not cause this.) |
 | `streamlit` is not recognised | Your virtual environment is not active. Repeat step 3 of the quick start. |
@@ -293,6 +310,8 @@ LC_weakness_tracker/
     db.py                     SQLite schema, migrations and queries
     validators.py             Input and CSV validation
     sample_data.py            Example attempts and example submissions
+    browser_import.py         Reads and validates leetcode_export.json from the browser script
+    tools/export_leetcode_history.js  Browser console script that exports your own history
     .streamlit/config.toml    Theme
     tests/                    pytest suite (one file per module)
     data/tracker.db           Your local database (created on first run, never committed)
@@ -306,6 +325,8 @@ LC_weakness_tracker/
 4. For each new problem, `fetch_problem_details()` gets its title, difficulty and topic tags into `lc_problems`.
 5. `sync_logic.build_plans()` groups submissions into attempts for the Dashboard and revision queue.
 6. `verdict_analysis` reads `lc_submissions` and `lc_problems` directly for Submission insights.
+
+The browser route replaces steps 1, 2 and 4: `tools/export_leetcode_history.js` collects the same data in the user's browser, `browser_import.parse_export()` validates the file, and `sync_service.import_browser_export()` runs steps 3, 5 and 6 with no network calls.
 
 ### Ideas if you want to help
 

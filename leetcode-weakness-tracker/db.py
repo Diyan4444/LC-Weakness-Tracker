@@ -7,7 +7,7 @@ import datetime
 from pathlib import Path
 import shutil
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 import pandas as pd
 
 # Default database directory and file location
@@ -564,6 +564,32 @@ def get_catalog(custom_path: str | Path | None = None) -> dict[str, dict[str, An
         conn.close()
 
 
+def save_catalog_rows(
+    rows: dict[str, dict[str, Any]], custom_path: str | Path | None = None
+) -> int:
+    """Insert or replace many problem entries in lc_problems in one transaction."""
+    if not rows:
+        return 0
+    today_str = datetime.date.today().isoformat()
+    data = [
+        (slug, d["number"], d["title"], d["difficulty"], "|".join(d["tags"]), today_str)
+        for slug, d in rows.items()
+    ]
+    conn = get_connection(custom_path)
+    try:
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO lc_problems (title_slug, number, title, difficulty, tags, fetched_on)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                data,
+            )
+        return len(data)
+    finally:
+        conn.close()
+
+
 def save_catalog_row(
     slug: str, details: dict[str, Any], custom_path: str | Path | None = None
 ) -> None:
@@ -597,10 +623,12 @@ def apply_sync_plan(
     processed_slugs: set[str],
     catalog: dict[str, dict[str, Any]],
     custom_path: str | Path | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Apply generated attempt plans in one atomic transaction.
 
     Processes only slugs that exist in processed_slugs and have a catalog entry.
+    progress_cb(done, total) is called after each problem, if given.
     """
     plans_by_slug: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for p in plans:
@@ -619,7 +647,10 @@ def apply_sync_plan(
         with conn:
             cursor = conn.cursor()
 
-            for slug in processed_slugs:
+            total_slugs = len(processed_slugs)
+            for done_slugs, slug in enumerate(processed_slugs, start=1):
+                if progress_cb is not None and (done_slugs % 10 == 0 or done_slugs == total_slugs):
+                    progress_cb(done_slugs, total_slugs)
                 if slug not in catalog:
                     continue
 

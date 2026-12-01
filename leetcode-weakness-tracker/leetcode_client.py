@@ -259,18 +259,11 @@ def _request_with_retry(
                     "click Reload credentials and try again."
                 )
 
-            # 2. Check for bot / Cloudflare protection
-            body_text = resp.text.lower()
-            if resp.status_code in (403, 503) and (
-                "cloudflare" in body_text
-                or "just a moment" in body_text
-                or "<!doctype html" in body_text
-                or "<html" in body_text
-            ):
-                raise BlockedError(
-                    "LeetCode's bot protection blocked the request. "
-                    "Wait a few minutes and try again. If it keeps happening, use CSV import instead."
-                )
+            # 2. HTML 403/503 pages: tell Cloudflare blocks apart from CSRF/login rejections
+            if resp.status_code in (403, 503):
+                html_error = _classify_html_rejection(resp)
+                if html_error is not None:
+                    raise html_error
 
             # 3. Check for 401 or 403 JSON auth failure
             if resp.status_code in (401, 403):
@@ -345,6 +338,59 @@ def _request_with_retry(
                 raise NetworkError(
                     "Could not reach leetcode.com. Check your internet connection."
                 ) from net_err
+
+
+BLOCKED_MESSAGE: str = (
+    "LeetCode's Cloudflare check blocked this app's request (HTTP {status}). This targets "
+    "scripts, not your account, and waiting does not always help. Use 'Import from your "
+    "browser' on this page instead: it downloads your history from your own logged-in "
+    "browser tab, which is not blocked."
+)
+
+CSRF_MESSAGE: str = (
+    "LeetCode rejected the request because the CSRF token did not match (HTTP 403). "
+    "Copy BOTH cookie values again from the same logged-in leetcode.com tab "
+    "(LEETCODE_SESSION and csrftoken), paste them into .env, click Reload credentials "
+    "and try again."
+)
+
+_CLOUDFLARE_MARKERS: tuple[str, ...] = (
+    "just a moment",
+    "cf-chl",
+    "challenge-platform",
+    "attention required",
+    "cf-ray",
+    "cloudflare",
+)
+
+
+def _classify_html_rejection(resp: Any) -> LeetCodeError | None:
+    """Turn an HTML 403/503 page into the right error, or None if it is not HTML.
+
+    LeetCode returns HTML both for Cloudflare challenges and for Django CSRF failures,
+    and the two need very different fixes.
+    """
+    body_text = (resp.text or "").lower()
+    headers = {k.lower(): str(v).lower() for k, v in (resp.headers or {}).items()}
+    is_html = "<html" in body_text or "<!doctype html" in body_text
+    is_cloudflare = headers.get("cf-mitigated") == "challenge" or any(
+        marker in body_text for marker in _CLOUDFLARE_MARKERS
+    )
+
+    if is_cloudflare:
+        return BlockedError(BLOCKED_MESSAGE.format(status=resp.status_code))
+    if resp.status_code == 403 and "csrf" in body_text:
+        return AuthError(CSRF_MESSAGE)
+    if is_html and resp.status_code == 403:
+        return AuthError(
+            "LeetCode refused the request (HTTP 403). Your cookies are most likely expired "
+            "or copied from different sessions. Copy fresh LEETCODE_SESSION and csrftoken "
+            "values, click Reload credentials and try again. If that does not help, use "
+            "'Import from your browser'."
+        )
+    if is_html:
+        return BlockedError(BLOCKED_MESSAGE.format(status=resp.status_code))
+    return None
 
 
 def verify_session() -> str:
@@ -516,11 +562,11 @@ def fetch_submissions(
     session, csrf = get_credentials()
 
     # Attempt Primary Method (REST API)
+    rows: list[dict[str, Any]] = []
     try:
         offset = 0
         last_key = ""
         page = 0
-        rows: list[dict[str, Any]] = []
         hit_page_limit = False
 
         while True:
@@ -610,6 +656,18 @@ def fetch_submissions(
         }
 
     except (ResponseShapeError, LeetCodeError) as err:
+        # LeetCode stops serving /api/submissions/ after a few hundred pages (403 / 429).
+        # If earlier pages worked, keep them and fetch the rest per problem instead.
+        if rows and isinstance(err, (AuthError, BlockedError, RateLimitError)):
+            fallback_rows = _fetch_submissions_fallback(session, csrf, progress_cb=progress_cb)
+            merged = {r["id"]: r for r in rows}
+            merged.update({r["id"]: r for r in fallback_rows})
+            return {
+                "rows": list(merged.values()),
+                "method": "rest_then_graphql",
+                "hit_page_limit": False,
+            }
+
         # If the error is an auth, network, rate-limit or blocked error, propagate it
         if isinstance(err, (AuthError, BlockedError, RateLimitError, NetworkError)):
             raise
@@ -646,7 +704,14 @@ def fetch_problem_details(slug: str) -> dict[str, Any] | None:
     if not isinstance(data, dict) or "data" not in data:
         return None
 
-    question = data.get("data", {}).get("question")
+    return parse_question(data.get("data", {}).get("question"))
+
+
+def parse_question(question: Any) -> dict[str, Any] | None:
+    """Validate a GraphQL `question` object into {number, title, difficulty, tags}.
+
+    Returns None when required fields are missing or malformed.
+    """
     if not isinstance(question, dict):
         return None
 

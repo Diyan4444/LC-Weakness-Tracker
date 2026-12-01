@@ -141,3 +141,84 @@ def rebuild_from_scratch(
     """
     db.delete_synced_data()
     return run_sync(full=True, progress_cb=progress_cb)
+
+
+def import_browser_export(
+    export: dict[str, Any],
+    progress_cb: Callable[[str, int, int | None, str], None] | None = None,
+) -> dict[str, Any]:
+    """Import a parsed browser export (see browser_import.parse_export) without any network calls.
+
+    Stores submissions and problem details, then rebuilds synced attempts exactly like run_sync.
+    Problems already cached from an earlier sync are reused when the file lacks their details.
+    progress_cb(phase, done, total, message) uses a fixed scale of 0..100 for done/total.
+    """
+    def report(pct: int, phase: str, message: str) -> None:
+        if progress_cb:
+            progress_cb(phase, pct, 100, message)
+
+    rows = export["rows"]
+    report(5, "Saving submissions", f"Saving {len(rows)} submissions...")
+    new_submissions_count = db.insert_submissions(rows)
+
+    report(20, "Saving problem details", f"Saving details for {len(export['details'])} problems...")
+    db.save_catalog_rows(export["details"])
+
+    report(30, "Reading data", "Reading all stored submissions...")
+    catalog = db.get_catalog()
+    all_submissions = db.get_all_submissions()
+    all_slugs = {s["slug"] for s in all_submissions}
+    missing = sorted(slug for slug in all_slugs if slug not in catalog)
+
+    report(40, "Grouping attempts", "Grouping submissions into practice attempts...")
+    plans = build_plans(all_submissions)
+    processed_slugs = {slug for slug in all_slugs if slug in catalog}
+
+    def on_plan_progress(done: int, total: int) -> None:
+        # Building attempts is the slow part: map it onto 45%..95%
+        pct = 45 + int(50 * done / total) if total else 95
+        report(pct, "Building attempts", f"Updating attempts: {done}/{total} problems")
+
+    report(45, "Building attempts", f"Updating attempts for {len(processed_slugs)} problems...")
+    plan_res = db.apply_sync_plan(plans, processed_slugs, catalog, progress_cb=on_plan_progress)
+    report(97, "Finishing", "Saving sync status...")
+
+    now_iso = datetime.datetime.now().isoformat()
+    db.set_sync_state("last_sync_at", now_iso)
+    # A complete export holds the full history, so later "Sync now" runs can be incremental.
+    if export.get("complete", True):
+        db.set_sync_state("last_full_sync_at", now_iso)
+    db.set_sync_state(
+        "last_sync_summary",
+        f"Mode: browser import, New submissions: {new_submissions_count}, "
+        f"Attempts added: {plan_res['inserted']}, Updated: {plan_res['updated']}",
+    )
+
+    warnings = list(plan_res.get("warnings", []))
+    stopped_early = None
+    if export.get("complete") is False:
+        reason = "; ".join(export.get("notes") or []) or "unknown reason"
+        stopped_early = (
+            "This export is partial: the browser script stopped before collecting everything "
+            f"({reason}). What it collected was imported. Run the script again later and import "
+            "the new file; submissions you already have are skipped."
+        )
+    if export.get("skipped"):
+        warnings.append(f"{export['skipped']} malformed submission row(s) in the file were skipped.")
+
+    return {
+        "mode": "browser import",
+        "username": db.get_sync_state("leetcode_username") or "",
+        "method": "browser_export",
+        "new_submissions": new_submissions_count,
+        "total_submissions": len(all_submissions),
+        "problems_in_data": len(all_slugs),
+        "attempts_inserted": plan_res["inserted"],
+        "attempts_updated": plan_res["updated"],
+        "attempts_unchanged": plan_res["unchanged"],
+        "attempts_removed": plan_res["removed"],
+        "problems_created": plan_res["problems_created"],
+        "skipped_no_metadata": missing,
+        "warnings": warnings,
+        "stopped_early": stopped_early,
+    }

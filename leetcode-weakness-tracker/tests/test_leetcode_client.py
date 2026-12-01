@@ -1,3 +1,4 @@
+import json
 """Unit tests for leetcode_client.py using mocked responses (no real network calls)."""
 
 from pathlib import Path
@@ -379,3 +380,32 @@ def test_fetch_problem_details_success_and_null(monkeypatch):
 
     p_null = fetch_problem_details("missing-slug")
     assert p_null is None
+
+
+def test_rest_page_limit_switches_to_fallback_and_keeps_rows(monkeypatch):
+    monkeypatch.setenv("LEETCODE_SESSION", "sess")
+    monkeypatch.setenv("LEETCODE_CSRF_TOKEN", "csrf")
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    class R:
+        def __init__(self, status, body):
+            self.status_code, self._body, self.headers = status, body, {}
+            self.text = json.dumps(body) if not isinstance(body, str) else body
+        def json(self):
+            return self._body
+
+    def fake(self, method, url, **kw):
+        if url == leetcode_client.SUBMISSIONS_URL:
+            if kw["params"]["offset"] == 0:
+                return R(200, {"submissions_dump": [{"id": 5, "timestamp": 50, "title_slug": "a",
+                                                     "status_display": "Accepted"}],
+                               "has_next": True, "last_key": ""})
+            return R(403, '{"detail": "forbidden"}')
+        return R(200, {"data": {}})
+
+    monkeypatch.setattr(requests.Session, "request", fake)
+    monkeypatch.setattr(leetcode_client, "_fetch_submissions_fallback",
+                        lambda s, c, progress_cb=None: [{"id": 1, "slug": "b", "status": "Wrong Answer", "ts": 10}])
+    res = leetcode_client.fetch_submissions()
+    assert res["method"] == "rest_then_graphql"
+    assert sorted(r["id"] for r in res["rows"]) == [1, 5]

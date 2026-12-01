@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 import analysis
+import browser_import
 import db
 import leetcode_client
 import sample_data
@@ -419,7 +420,7 @@ def page_sync_leetcode() -> None:
 4. Under Storage, expand **Cookies** and select `https://leetcode.com`.
 5. Locate the cookie named `LEETCODE_SESSION` and copy its value.
 6. Locate the cookie named `csrftoken` and copy its value.
-7. Create a file named `.env` in the project root next to `app.py` (copy `.env.example`).
+7. In the main project folder (the one with `requirements.txt`, one level above `app.py`), copy `.env.example` to a new file named `.env`.
 8. Paste the values into `.env`:
    ```
    LEETCODE_SESSION=your_session_cookie_here
@@ -446,14 +447,8 @@ def page_sync_leetcode() -> None:
     # 4. Sync stats
     st.subheader("Sync status")
     stats = db.get_sync_stats()
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Submissions stored", stats["submissions"])
-    c2.metric("Synced attempts", stats["synced_attempts"])
-    c3.metric("Problems known", stats["catalog_problems"])
-
-    last_sync_txt = stats["last_sync_at"] or "Never"
-    last_full_txt = stats["last_full_sync_at"] or "Never"
-    st.caption(f"Last sync: {last_sync_txt} | Last full sync: {last_full_txt}")
+    # Filled in at the end of the page so it reflects an import or sync that just ran.
+    stats_slot = st.empty()
 
     # 5. Sync trigger button
     is_first_sync = stats["last_full_sync_at"] is None
@@ -484,6 +479,81 @@ def page_sync_leetcode() -> None:
             st.error(f"Something unexpected went wrong: {type(exc).__name__}")
         finally:
             st.session_state["sync_running"] = False
+
+    # 5b. Browser import fallback (no requests from this app, so Cloudflare cannot block it)
+    import_open = bool(st.session_state.get("browser_export_file")) or "browser_import_result" in st.session_state
+    with st.expander("Import from your browser (use this if sync gets blocked)", expanded=import_open):
+        st.markdown(
+            "If sync keeps failing with a Cloudflare / bot-protection message, let your own "
+            "logged-in browser download your history instead. It reads only your submission "
+            "list and problem tags (never your code) and saves a file to your Downloads folder.\n\n"
+            "1. Open **https://leetcode.com** in the browser where you are logged in.\n"
+            "2. Press **F12** and open the **Console** tab. Chrome and Edge may ask you to type "
+            "`allow pasting` first.\n"
+            "3. Copy the script below (copy icon, top right), paste it into the console and press **Enter**.\n"
+            "4. Leave the tab open until it says **Done**. `leetcode_export.json` is downloaded.\n"
+            "5. Upload that file here and click **Import file**.\n\n"
+            "The same script is in `leetcode-weakness-tracker/tools/export_leetcode_history.js` "
+            "if you want to read it first. Only paste code you trust into the console."
+        )
+        with st.expander("Show the export script"):
+            st.code(browser_import.export_script(), language="javascript")
+
+        uploaded_export = st.file_uploader("leetcode_export.json", type=["json"], key="browser_export_file")
+
+        # Check the file as soon as it is chosen, so problems show up before clicking Import.
+        parsed_export = None
+        if uploaded_export is not None:
+            try:
+                parsed_export = browser_import.parse_export(uploaded_export.getvalue())
+                n_rows = len(parsed_export["rows"])
+                n_probs = len({r["slug"] for r in parsed_export["rows"]})
+                if n_rows == 0:
+                    st.warning("This file is valid but contains no submissions. Did the script finish?")
+                    parsed_export = None
+                elif parsed_export["complete"]:
+                    st.success(f"Valid export: {n_rows} submissions across {n_probs} problems.")
+                else:
+                    st.warning(
+                        f"Partial export: {n_rows} submissions across {n_probs} problems. The script "
+                        "stopped early, but you can import this and run it again later."
+                    )
+            except browser_import.ExportFileError as err:
+                st.error(f"This file can't be imported: {err}")
+
+        if st.button("Import file", disabled=parsed_export is None):
+            st.session_state.pop("browser_import_result", None)
+            import_bar = st.progress(0, text="Starting import... 0%")
+
+            def on_import_progress(phase: str, done: int, total: int | None, message: str) -> None:
+                pct = min(max(int(100 * done / total), 0), 100) if total else 0
+                import_bar.progress(pct, text=f"{message} {pct}%")
+
+            try:
+                report = sync_service.import_browser_export(parsed_export, progress_cb=on_import_progress)
+                import_bar.progress(100, text="Import complete. 100%")
+                st.session_state["last_sync_report"] = report
+                st.session_state["browser_import_result"] = ("ok", report)
+            except Exception as exc:  # show the real reason, never just the type name
+                import traceback
+
+                traceback.print_exc()
+                import_bar.progress(100, text="Import failed.")
+                st.session_state["browser_import_result"] = ("error", f"{type(exc).__name__}: {exc}")
+                st.exception(exc)
+
+        result = st.session_state.get("browser_import_result")
+        if result is not None:
+            kind, payload = result
+            if kind == "ok":
+                st.success(
+                    f"Imported {payload['new_submissions']} new submissions "
+                    f"({payload['total_submissions']} stored in total), "
+                    f"{payload['attempts_inserted']} attempts added. "
+                    "Open **Submission insights** or **Dashboard** to see your results."
+                )
+            else:
+                st.error(f"Import failed: {payload}")
 
     # 6. Report display
     if "last_sync_report" in st.session_state:
@@ -516,6 +586,18 @@ def page_sync_leetcode() -> None:
         st.caption(f"Download method used: {rep.get('method', 'rest')}")
 
     st.markdown("---")
+
+    # Render sync status now that any sync / import on this run has finished
+    fresh = db.get_sync_stats()
+    with stats_slot.container():
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Submissions stored", fresh["submissions"])
+        c2.metric("Synced attempts", fresh["synced_attempts"])
+        c3.metric("Problems known", fresh["catalog_problems"])
+        st.caption(
+            f"Last sync: {fresh['last_sync_at'] or 'Never'} | "
+            f"Last full sync: {fresh['last_full_sync_at'] or 'Never'}"
+        )
 
     # 7. Start over (advanced)
     with st.expander("Start over (advanced)"):
