@@ -16,6 +16,7 @@ import leetcode_client
 import sample_data
 import scheduler
 import sync_service
+import verdict_analysis
 from validators import (
     COMMON_TAGS,
     OUTCOME_KEY_TO_LABEL,
@@ -63,6 +64,7 @@ def render_sidebar() -> str:
 
     pages = [
         "Dashboard",
+        "Submission insights",
         "Log an attempt",
         "Sync from LeetCode",
         "Revision queue",
@@ -72,7 +74,7 @@ def render_sidebar() -> str:
     page = st.sidebar.radio("Navigation", pages)
 
     st.sidebar.markdown("---")
-    st.sidebar.caption("Built by <your name> | Sophomore, BJTR")
+    st.sidebar.caption("Open source (MIT) · Built by Diyan Shah")
     return page
 
 
@@ -149,12 +151,107 @@ def page_dashboard(today: datetime.date) -> None:
             "total_attempts": "Attempts",
         }
     )
-    st.dataframe(display_top_5, hide_index=True, use_container_width=True)
+    st.dataframe(display_top_5, hide_index=True, width="stretch")
 
     # Weakness score by topic chart
     st.subheader("Weakness score by topic")
     chart_data = scored_tags.set_index("tag")[["score"]]
     st.bar_chart(chart_data)
+
+
+def page_submission_insights() -> None:
+    """Rank topics by LeetCode verdicts: first-try rate, failed submissions, unsolved problems."""
+    st.header("Submission insights")
+    st.markdown(
+        "Built from every judged submission you synced from LeetCode. For each problem, only "
+        "submissions **up to your first Accepted** count, and compile errors are ignored."
+    )
+
+    submissions = db.get_all_submissions()
+    catalog = db.get_catalog()
+    if not submissions:
+        st.info(
+            "No LeetCode submissions yet. Run a sync from the **Sync from LeetCode** page, "
+            "or turn on the example below to see what this page shows."
+        )
+        if not st.toggle("Show example data", value=False):
+            return
+        submissions, catalog = sample_data.get_sample_submissions()
+        st.warning("You are looking at made-up example data. It is not saved anywhere.")
+
+    problems = verdict_analysis.build_problem_table(submissions, catalog)
+    table = verdict_analysis.build_verdict_table(submissions, catalog)
+    if problems.empty:
+        st.info("None of your synced submissions were judged yet (only compile errors or pending).")
+        return
+
+    missing = problems[~problems["has_details"]]
+    if not missing.empty:
+        st.warning(
+            f"{len(missing)} problem(s) are missing their topic tags (the last sync probably stopped "
+            "early). They are left out of the topic ranking until you run **Sync now** again."
+        )
+
+    n = len(problems)
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Problems submitted", n)
+    col2.metric("First-try Accepted", f"{problems['first_try'].mean():.0%}")
+    col3.metric("Avg failed submissions", f"{problems['fails'].mean():.2f}")
+    col4.metric("Tried but unsolved", int((~problems["solved"]).sum()))
+
+    ranked = table[table["score"].notna()]
+    st.markdown("---")
+    if ranked.empty:
+        st.info(
+            f"Each topic needs at least {verdict_analysis.MIN_PROBLEMS_PER_TAG} problems "
+            "before it is ranked. Keep solving and sync again."
+        )
+    else:
+        st.subheader("Topics ranked weakest first")
+        display = ranked.assign(first_try_rate=(ranked["first_try_rate"] * 100).round(0)).rename(columns={
+            "tag": "Topic", "score": "Score", "label": "Label", "problems": "Problems",
+            "first_try_rate": "First try %", "avg_fails_before_ac": "Avg fails before AC",
+            "unsolved": "Unsolved", "main_issue": "Main issue",
+        })[["Topic", "Score", "Label", "Problems", "First try %", "Avg fails before AC", "Unsolved", "Main issue"]]
+        st.dataframe(display, hide_index=True, width="stretch")
+
+        st.subheader("How you fail, by topic")
+        st.caption("Wrong Answer = logic or edge cases. TLE/MLE = the approach is too slow. Runtime Error = crashes.")
+        mix = ranked.set_index("tag")[["wrong_answer", "too_slow", "runtime_error"]].rename(columns={
+            "wrong_answer": "Wrong Answer", "too_slow": "TLE / MLE", "runtime_error": "Runtime Error",
+        })
+        st.bar_chart(mix)
+
+    unranked = table[table["score"].isna()]
+    if not unranked.empty:
+        with st.expander(f"Topics with too few problems to rank ({len(unranked)})"):
+            st.dataframe(
+                unranked[["tag", "problems", "solved", "unsolved", "avg_fails_before_ac"]].rename(columns={
+                    "tag": "Topic", "problems": "Problems", "solved": "Solved",
+                    "unsolved": "Unsolved", "avg_fails_before_ac": "Avg fails before AC",
+                }),
+                hide_index=True, width="stretch",
+            )
+
+    st.markdown("---")
+    st.subheader("Problems in a topic")
+    if table.empty:
+        return
+    tags = sorted(table["tag"].tolist())
+    default_idx = tags.index(ranked.iloc[0]["tag"]) if not ranked.empty else 0
+    chosen = st.selectbox("Topic", tags, index=default_idx)
+    in_tag = problems[problems["tags"].apply(lambda t: chosen in t)].copy()
+    in_tag["Status"] = in_tag.apply(
+        lambda r: "First try" if r["first_try"] else ("Solved" if r["solved"] else "Unsolved"), axis=1
+    )
+    in_tag = in_tag.sort_values(["solved", "fails"], ascending=[True, False])
+    st.dataframe(
+        in_tag[["title", "difficulty", "Status", "fails", "wrong_answer", "too_slow", "runtime_error", "other_fail"]].rename(columns={
+            "title": "Problem", "difficulty": "Difficulty", "fails": "Failed submissions",
+            "wrong_answer": "WA", "too_slow": "TLE/MLE", "runtime_error": "RE", "other_fail": "Other",
+        }),
+        hide_index=True, width="stretch",
+    )
 
 
 def page_log_attempt(today: datetime.date) -> None:
@@ -603,7 +700,7 @@ def page_revision_queue(today: datetime.date) -> None:
                 "stage": "Stage",
             }
         )
-        st.dataframe(display_upcoming, hide_index=True, use_container_width=True)
+        st.dataframe(display_upcoming, hide_index=True, width="stretch")
 
 
 def page_history() -> None:
@@ -685,7 +782,7 @@ def page_history() -> None:
     if not display_rows:
         st.info("No attempts match the selected filters.")
     else:
-        st.dataframe(pd.DataFrame(display_rows), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(display_rows), hide_index=True, width="stretch")
 
     st.markdown("---")
     st.subheader("Delete an attempt")
@@ -940,6 +1037,8 @@ def main() -> None:
 
     if current_page == "Dashboard":
         page_dashboard(today)
+    elif current_page == "Submission insights":
+        page_submission_insights()
     elif current_page == "Log an attempt":
         page_log_attempt(today)
     elif current_page == "Sync from LeetCode":

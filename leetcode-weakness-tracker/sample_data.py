@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
+from sync_logic import normalize_tags
+
 
 def get_sample_attempts(today: datetime.date | None = None) -> list[dict[str, Any]]:
     """Generate approximately 25 realistic attempts spread over the last 60 days.
@@ -316,3 +318,66 @@ def get_sample_attempts(today: datetime.date | None = None) -> list[dict[str, An
 
 
 SAMPLE_ATTEMPTS = get_sample_attempts()
+
+
+# (slug, title, difficulty, tags, verdicts in order) — example history for the
+# Submission insights page. Never written to the database.
+_SAMPLE_SUBMISSION_HISTORY: list[tuple[str, str, str, list[str], list[str]]] = [
+    # Dynamic programming: mostly wrong answers, one unsolved -> Weak
+    ("climbing-stairs", "Climbing Stairs", "Easy", ["dynamic programming", "math"], ["Wrong Answer", "Accepted"]),
+    ("house-robber", "House Robber", "Medium", ["array", "dynamic programming"], ["Wrong Answer", "Wrong Answer", "Accepted"]),
+    ("coin-change", "Coin Change", "Medium", ["dynamic programming", "breadth-first search"], ["Wrong Answer", "Time Limit Exceeded", "Wrong Answer", "Accepted"]),
+    ("longest-increasing-subsequence", "Longest Increasing Subsequence", "Medium", ["array", "binary search", "dynamic programming"], ["Time Limit Exceeded", "Accepted"]),
+    ("edit-distance", "Edit Distance", "Hard", ["string", "dynamic programming"], ["Wrong Answer", "Wrong Answer", "Wrong Answer"]),
+    ("word-break", "Word Break", "Medium", ["hash table", "string", "dynamic programming"], ["Wrong Answer", "Accepted"]),
+    # Graphs: correct logic but too slow -> TLE is the main issue
+    ("number-of-islands", "Number of Islands", "Medium", ["depth-first search", "breadth-first search", "matrix"], ["Accepted"]),
+    ("course-schedule", "Course Schedule", "Medium", ["depth-first search", "breadth-first search", "graph"], ["Time Limit Exceeded", "Accepted"]),
+    ("network-delay-time", "Network Delay Time", "Medium", ["breadth-first search", "graph", "heap (priority queue)"], ["Time Limit Exceeded", "Time Limit Exceeded", "Accepted"]),
+    ("word-ladder", "Word Ladder", "Hard", ["hash table", "string", "breadth-first search"], ["Time Limit Exceeded", "Wrong Answer", "Accepted"]),
+    ("clone-graph", "Clone Graph", "Medium", ["hash table", "depth-first search", "graph"], ["Accepted"]),
+    # Binary search: off-by-one crashes
+    ("binary-search", "Binary Search", "Easy", ["array", "binary search"], ["Runtime Error", "Accepted"]),
+    ("search-in-rotated-sorted-array", "Search in Rotated Sorted Array", "Medium", ["array", "binary search"], ["Runtime Error", "Wrong Answer", "Accepted"]),
+    ("find-minimum-in-rotated-sorted-array", "Find Minimum in Rotated Sorted Array", "Medium", ["array", "binary search"], ["Accepted"]),
+    ("koko-eating-bananas", "Koko Eating Bananas", "Medium", ["array", "binary search"], ["Runtime Error", "Accepted"]),
+    # Arrays / hash tables / strings: mostly first try -> Strong
+    ("two-sum", "Two Sum", "Easy", ["array", "hash table"], ["Accepted", "Accepted"]),
+    ("contains-duplicate", "Contains Duplicate", "Easy", ["array", "hash table"], ["Compile Error", "Accepted"]),
+    ("valid-anagram", "Valid Anagram", "Easy", ["hash table", "string"], ["Accepted"]),
+    ("group-anagrams", "Group Anagrams", "Medium", ["array", "hash table", "string"], ["Accepted"]),
+    ("top-k-frequent-elements", "Top K Frequent Elements", "Medium", ["array", "hash table", "heap (priority queue)"], ["Accepted"]),
+    ("product-of-array-except-self", "Product of Array Except Self", "Medium", ["array"], ["Wrong Answer", "Accepted"]),
+    ("longest-substring-without-repeating-characters", "Longest Substring Without Repeating Characters", "Medium", ["hash table", "string", "sliding window"], ["Accepted"]),
+    ("valid-palindrome", "Valid Palindrome", "Easy", ["two pointers", "string"], ["Accepted"]),
+    ("3sum", "3Sum", "Medium", ["array", "two pointers"], ["Time Limit Exceeded", "Accepted"]),
+    ("container-with-most-water", "Container With Most Water", "Medium", ["array", "two pointers"], ["Accepted"]),
+]
+
+
+def get_sample_submissions(
+    today: datetime.date | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return (submissions, catalog) shaped like synced LeetCode data, for previewing
+    the Submission insights page before a real sync. Nothing is saved to the database.
+    """
+    if today is None:
+        today = datetime.date.today()
+    start = datetime.datetime.combine(today - datetime.timedelta(days=40), datetime.time(18, 0))
+
+    submissions: list[dict[str, Any]] = []
+    catalog: dict[str, dict[str, Any]] = {}
+    sub_id = 1
+    for number, (slug, title, difficulty, tags, verdicts) in enumerate(_SAMPLE_SUBMISSION_HISTORY, start=1):
+        catalog[slug] = {
+            "number": number,
+            "title": title,
+            "difficulty": difficulty,
+            "tags": normalize_tags([{"name": t} for t in tags]),
+        }
+        day_start = start + datetime.timedelta(days=number)
+        for k, verdict in enumerate(verdicts):
+            ts = int((day_start + datetime.timedelta(minutes=10 * k)).timestamp())
+            submissions.append({"id": sub_id, "slug": slug, "status": verdict, "ts": ts})
+            sub_id += 1
+    return submissions, catalog
