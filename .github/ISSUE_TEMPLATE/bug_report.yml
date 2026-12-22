@@ -1,0 +1,42 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Please leave out passwords, keys and personal details. Security problems go to SECURITY.md, not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part?
+      options:
+        - LeetCode sync
+        - Browser import
+        - Dashboard or insights
+        - Revision schedule
+        - CSV import or export
+        - Something else
+  - type: input
+    id: environment
+    attributes:
+      label: Your setup
+      placeholder: "Windows 11, Chrome 140"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or error messages

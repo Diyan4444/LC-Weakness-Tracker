@@ -25,6 +25,8 @@ It runs **on your own computer**. There is no website, no account to create, and
 
 ---
 
+![The dashboard with sample data](docs/screenshot.png)
+
 ## What it does, in plain words
 
 Every time you press **Submit** on LeetCode, LeetCode judges your code and saves a verdict:
@@ -279,7 +281,7 @@ Up to 2 MB and 5000 rows. Rows that exactly match an attempt you already have (s
 
 ## For contributors
 
-Contributions are welcome: bug reports, new insights, UI improvements, and support for more sites.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md), and report security problems as described in [SECURITY.md](SECURITY.md). Contributions are welcome: bug reports, new insights, UI improvements, and support for more sites.
 
 ### Run the tests
 
@@ -328,7 +330,7 @@ LC_weakness_tracker/
 
 The browser route replaces steps 1, 2 and 4: `tools/export_leetcode_history.js` collects the same data in the user's browser, `browser_import.parse_export()` validates the file, and `sync_service.import_browser_export()` runs steps 3, 5 and 6 with no network calls.
 
-### Ideas if you want to help
+### Roadmap ideas
 
 - Weight failures by difficulty (failing an Easy says more than failing a Hard).
 - Show how each topic has improved over time.
